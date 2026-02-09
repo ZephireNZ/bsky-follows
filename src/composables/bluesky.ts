@@ -5,9 +5,16 @@ import { computed, ref } from 'vue'
 import { storeToRefs } from 'pinia'
 import { Follow, ProcessedState, RankedResult, useBskyStore } from '@/stores/bskyStore'
 
+export enum CrawlMode {
+  Following = 'following',
+  FollowedBy = 'followed-by',
+}
+
 function bskyCrawling() {
   const { follows, userPosts, progress, identifier, rawUserCounts } = storeToRefs(useBskyStore())
   const pause = ref(false)
+
+  const crawled = new Set<string>()
 
   const agent = new AtpAgent({ service: 'https://public.api.bsky.app' })
 
@@ -34,56 +41,109 @@ function bskyCrawling() {
     return data.feed
   }
 
-  async function* getAllFollowsGenerator(actor: string) {
+  async function* getAllFollowsGenerator(actor: string, limit = 1000) {
     let cursor: string | undefined = undefined
+    let count: number = 0
     do {
       // Pause before continuing
       await until(pause).not.toBeTruthy()
 
       const { data, success } = await agent.getFollows({ actor, cursor })
+      count += data.follows.length
       if (!success) throw new Error(`Failed to load follows for ${actor} `)
-      yield data.follows
+      for (const follow of data.follows) {
+        yield follow
+      }
       cursor = data.cursor
-    } while (cursor !== undefined)
+    } while (cursor !== undefined && count < limit)
   }
 
-  async function crawlFollows(user: string) {
-    const chunkSize = 10
+  async function* getAllFollowersGenerator(actor: string, limit = 1000) {
+    let cursor: string | undefined = undefined
+    let count: number = 0
+    do {
+      // Pause before continuing
+      await until(pause).not.toBeTruthy()
+
+      const { data, success } = await agent.getFollowers({ actor, cursor })
+      count += data.followers.length
+      if (!success) throw new Error(`Failed to load followers for ${actor} `)
+      for (const follower of data.followers) {
+        yield follower
+      }
+      cursor = data.cursor
+    } while (cursor !== undefined && count < limit)
+  }
+
+  async function crawlUserFollows(user: string, mode: CrawlMode = CrawlMode.Following) {
+    const chunkSize = mode == CrawlMode.Following ? 10 : 5
 
     // Populate top-level list of followers to crawl
-    follows.value = []
-    for await (const myFollows of getAllFollowsGenerator(user)) {
-      follows.value.push(...myFollows.map((f) => ({ ...f, state: ProcessedState.NotStarted })))
-    }
+    const myFollows = await Array.fromAsync(getAllFollowsGenerator(user))
+    follows.value = myFollows.map((f) => ({
+      ...f,
+      state: ProcessedState.NotStarted,
+    }))
 
     for (let idx = 0; idx < follows.value.length; idx += chunkSize) {
       const chunk = follows.value.slice(idx, idx + chunkSize)
-      await Promise.all(chunk.map((f) => crawlUser(f)))
+      await Promise.all(chunk.map((f) => crawlUser(f, mode)))
     }
   }
 
-  async function crawlUser(myFollow: Follow) {
+  async function crawlUser(myFollow: Follow, mode: CrawlMode = CrawlMode.Following) {
     console.log(`[${myFollow.handle}] starting`)
-    const { followsCount } = await getProfile(myFollow.did)
-
-    if ((followsCount ?? 0) > 1000) {
-      console.warn(`Skipping ${myFollow.handle} due to ${followsCount} followers`)
-      myFollow.state = ProcessedState.Failed
-      return
-    }
 
     myFollow.state = ProcessedState.Processing
 
-    try {
-      for await (const followings of getAllFollowsGenerator(myFollow.did)) {
-        console.log(`[${myFollow.handle}] found ${followings.length} of ${followsCount} followers`)
-        const filtered = followings.filter((f) => !follows.value.some((mf) => mf.did === f.did))
-        console.log(`[${myFollow.handle}] found ${filtered.length} filtered followers`)
+    if (mode === CrawlMode.Following) {
+      await crawlFollows(myFollow)
+    } else if (mode === CrawlMode.FollowedBy) {
+      await crawlFollowers(myFollow)
+    }
+  }
 
-        const start = Date.now()
-        rawUserCounts.value.push(...filtered.map((f) => f.did))
-        console.log(`took ${Date.now() - start}ms`)
+  async function crawlFollows(myFollow: Follow) {
+    const { followsCount } = await getProfile(myFollow.did)
+    myFollow.total = followsCount
+    myFollow.processed = 0
+    try {
+      const filtered = []
+      for await (const following of getAllFollowsGenerator(myFollow.did)) {
+        myFollow.processed! += 1
+        if (follows.value.some((mf) => mf.did === following.did)) continue
+
+        filtered.push(following)
       }
+
+      console.log(`[${myFollow.handle}] found ${filtered.length} filtered followers`)
+
+      const start = Date.now()
+      rawUserCounts.value.push(...filtered.map((f) => f.did))
+      console.log(`took ${Date.now() - start}ms`)
+
+      myFollow.state = ProcessedState.Complete
+      console.log(`[${myFollow.handle}] done`)
+    } catch (err) {
+      console.error(`Failed to crawl ${myFollow.handle}`, err)
+      myFollow.state = ProcessedState.Failed
+    }
+  }
+
+  async function crawlFollowers(myFollow: Follow) {
+    const { followersCount } = await getProfile(myFollow.did)
+    myFollow.total = followersCount
+    myFollow.processed = 0
+    try {
+      const start = Date.now()
+      for await (const follower of getAllFollowersGenerator(myFollow.did)) {
+        if (crawled.has(follower.did)) continue
+        crawled.add(follower.did)
+
+        await crawlFollows({ ...follower, state: ProcessedState.NotStarted })
+        myFollow.processed! += 1
+      }
+      console.log(`took ${Date.now() - start}ms`)
 
       myFollow.state = ProcessedState.Complete
       console.log(`[${myFollow.handle}] done`)
@@ -116,7 +176,7 @@ function bskyCrawling() {
     progress,
     ranked,
     pause,
-    crawlFollows,
+    crawlUserFollows,
     getRecentImagePosts,
     getProfile,
     identifier,

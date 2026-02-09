@@ -1,5 +1,5 @@
 <script lang="ts" setup>
-import { useBskyCrawling } from '@/composables/bluesky'
+import { CrawlMode, useBskyCrawling } from '@/composables/bluesky'
 import { ProcessedState } from '@/stores/bskyStore'
 import {
   IconField,
@@ -12,13 +12,15 @@ import {
   MeterItem,
   Avatar,
   VirtualScroller,
+  RadioButton,
 } from 'primevue'
 import { computed, ref } from 'vue'
 
-const { crawlFollows, pause, follows, progress, identifier } = useBskyCrawling()
+const { crawlUserFollows, pause, follows, progress, identifier } = useBskyCrawling()
 
 const started = ref(false)
 const username = ref(identifier)
+const mode = ref<CrawlMode>(CrawlMode.Following)
 
 const totalFollows = computed(() => follows.value.length)
 
@@ -47,7 +49,7 @@ async function onClick() {
     pause.value = !pause.value
   } else {
     started.value = true
-    await crawlFollows(username.value)
+    await crawlUserFollows(username.value, mode.value)
   }
 }
 </script>
@@ -63,6 +65,31 @@ async function onClick() {
           </IconField>
           <label for="username">Bluesky Username</label>
         </FloatLabel>
+        <div class="flex flex-col gap-2">
+          <div class="flex items-center gap-2">
+            <RadioButton
+              v-model="mode"
+              :disabled="started"
+              inputId="following"
+              name="following"
+              value="following"
+              v-tooltip.right="'Searches for users you follow are following'"
+            />
+            <label for="following">Following</label>
+          </div>
+          <div class="flex items-center gap-2">
+            <RadioButton
+              v-model="mode"
+              :disabled="started"
+              inputId="followed-by"
+              name="followed-by"
+              value="followed-by"
+              v-tooltip.right="'Uses the followers of people you follow'"
+            />
+            <label for="followed-by">Followed By</label>
+          </div>
+        </div>
+
         <Button @click="onClick">{{ started ? (pause ? 'Resume' : 'Pause') : 'Start' }}</Button>
         <MeterGroup :value="meterItems" :max="totalFollows" />
       </div>
@@ -86,6 +113,7 @@ async function onClick() {
             />
             <div class="overflow-x-clip">
               {{ follow.displayName !== '' ? follow.displayName : follow.handle }}
+              ({{ follow.processed }} / {{ follow.total }})
             </div>
           </div>
         </template>

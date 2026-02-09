@@ -12,6 +12,8 @@ export enum ProcessedState {
 
 export type Follow = ProfileView & {
   state: ProcessedState
+  total?: number
+  processed?: number
 }
 
 export type Result = ProfileView & {
